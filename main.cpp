@@ -35,6 +35,8 @@ static const wchar_t *kDays[7] = {
 static const wchar_t kDigits[10] = {L'०',L'१',L'२',L'३',L'४',L'५',L'६',L'७',L'८',L'९'};
 
 static HWND g_hwnd;
+static HANDLE g_mtx;
+static bool g_exiting;
 static HFONT g_font;
 static NOTIFYICONDATAW g_nid;
 static UINT g_taskbarCreated;
@@ -91,9 +93,20 @@ static void UpdateText() {
 }
 
 // ---------- layout ----------
+// Win11's taskbar draws above every topmost window, so we live INSIDE the taskbar:
+// turn our popup into a child of Shell_TrayWnd.
+static void Attach(HWND tray) {
+    if (GetParent(g_hwnd) == tray) return;
+    LONG_PTR st = GetWindowLongPtrW(g_hwnd, GWL_STYLE);
+    st = (st & ~(LONG_PTR)WS_POPUP) | WS_CHILD | WS_VISIBLE;
+    SetWindowLongPtrW(g_hwnd, GWL_STYLE, st);
+    SetParent(g_hwnd, tray);
+}
+
 static void Reposition() {
     HWND tray = FindWindowW(L"Shell_TrayWnd", NULL);
     if (!tray) return;
+    Attach(tray);
     RECT tb; GetWindowRect(tray, &tb);
     int tbW = tb.right - tb.left, tbH = tb.bottom - tb.top;
     bool vertical = tbH > tbW;
@@ -126,7 +139,9 @@ static void Reposition() {
         x = (haveNotify ? nt.left : tb.right - 200) - w;
         y = tb.top;
     }
-    SetWindowPos(g_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // Child windows use coordinates relative to the taskbar.
+    SetWindowPos(g_hwnd, HWND_TOP, x - tb.left, y - tb.top, w, h,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
     InvalidateRect(g_hwnd, NULL, TRUE);
 }
 
@@ -186,11 +201,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_COMMAND:
         if (LOWORD(wp) == ID_AUTOSTART) SetAutostart(!AutostartOn());
-        else if (LOWORD(wp) == ID_EXIT) DestroyWindow(h);
+        else if (LOWORD(wp) == ID_EXIT) { g_exiting = true; DestroyWindow(h); }
         return 0;
     case WM_DESTROY:
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
         KillTimer(h, TIMER_ID);
+        if (!g_exiting) {   // taskbar (our parent) died, e.g. Explorer restarted: relaunch
+            wchar_t self[MAX_PATH];
+            GetModuleFileNameW(NULL, self, MAX_PATH);
+            if (g_mtx) { ReleaseMutex(g_mtx); CloseHandle(g_mtx); g_mtx = NULL; }
+            ShellExecuteW(NULL, L"open", self, L"--wait", NULL, SW_SHOWNORMAL);
+        }
         PostQuitMessage(0);
         return 0;
     default:
@@ -202,8 +223,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 // ---------- entry ----------
-int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
-    HANDLE mtx = CreateMutexW(NULL, TRUE, L"NepDateSingleInstance");
+int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR cmd, int) {
+    if (cmd && wcsstr(cmd, L"--wait"))   // relaunched: wait for the new taskbar
+        for (int i = 0; i < 40 && !FindWindowW(L"Shell_TrayWnd", NULL); i++) Sleep(500);
+    g_mtx = CreateMutexW(NULL, TRUE, L"NepDateSingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     SetProcessDPIAware();
 
@@ -212,8 +235,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     RegisterClassW(&wc);
 
-    g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+    g_hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                              kClass, L"NepDate", WS_POPUP, 0, 0, 10, 10, NULL, NULL, hi, NULL);
+    SetLayeredWindowAttributes(g_hwnd, 0, 255, LWA_ALPHA);
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     UpdateText();
@@ -225,6 +249,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     MSG m;
     while (GetMessageW(&m, NULL, 0, 0) > 0) { TranslateMessage(&m); DispatchMessageW(&m); }
     if (g_font) DeleteObject(g_font);
-    ReleaseMutex(mtx);
+    if (g_mtx) ReleaseMutex(g_mtx);
     return 0;
 }
