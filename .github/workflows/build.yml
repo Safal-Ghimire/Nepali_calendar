@@ -1,0 +1,18 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile
+        shell: cmd
+        run: cl /O2 /Os /MT /EHsc /utf-8 /DUNICODE /D_UNICODE main.cpp /Fe:nepdate.exe /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup user32.lib gdi32.lib shell32.lib advapi32.lib
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nepdate
+          path: nepdate.exe
